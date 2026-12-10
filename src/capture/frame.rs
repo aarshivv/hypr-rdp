@@ -23,6 +23,29 @@ const FRAME_STATS_LOG_INTERVAL: Duration = Duration::from_secs(1);
 #[cfg(test)]
 const FRAME_STATS_LOG_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
+/// Bitmap updates allowed to wait for the server at once.
+///
+/// A bitmap update is a full uncompressed frame (33 MB at 3840x2160). The
+/// server encodes and sends them more slowly than capture produces them at
+/// high resolutions, so a deep queue grows by gigabytes and every frame in it
+/// is that much older by the time the client sees it. Holding capture back
+/// instead drops the frames nobody would see in time.
+const BITMAP_QUEUE_LIMIT: usize = 1;
+const BITMAP_QUEUE_POLL: Duration = Duration::from_millis(1);
+
+/// Blocks until the server has taken enough queued updates for one more
+/// bitmap. Returns false when the session's receiver is gone.
+fn wait_for_bitmap_room(tx: &mpsc::Sender<DisplayUpdate>) -> bool {
+    while tx.max_capacity() - tx.capacity() >= BITMAP_QUEUE_LIMIT {
+        if tx.is_closed() {
+            return false;
+        }
+        std::thread::sleep(BITMAP_QUEUE_POLL);
+    }
+    // A dropped receiver also empties the queue, which looks like room.
+    !tx.is_closed()
+}
+
 /// Common frame processing: EGFX AVC/ClearCodec encoding or bitmap fallback.
 pub(super) struct FrameProcessor {
     egfx_shared: Option<Arc<EgfxShared>>,
@@ -1027,6 +1050,10 @@ impl FrameProcessor {
         };
 
         if !sent_via_egfx && should_send_bitmap {
+            if !wait_for_bitmap_room(tx) {
+                tracing::info!("Display update channel closed");
+                return false;
+            }
             self.sent_first_frame = true;
             let update = DisplayUpdate::Bitmap(BitmapUpdate {
                 x: 0,
@@ -1393,6 +1420,75 @@ mod tests {
         assert!(processor.sent_first_frame);
         assert!(processor.pending_damage_regions.is_empty());
         assert!(display_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn bitmap_frames_wait_for_the_server_instead_of_queueing() {
+        let width = 8;
+        let height = 4;
+        let stride = width * 4;
+        let (display_tx, mut display_rx) = mpsc::channel(128);
+        let frame = gradient_bgra_frame(width, height, stride);
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let capture = {
+            let sent = Arc::clone(&sent);
+            let depth_tx = display_tx.clone();
+            std::thread::spawn(move || {
+                let mut processor = FrameProcessor::new(
+                    None,
+                    width as u32,
+                    height as u32,
+                    PixelFormat::BgrA32,
+                    stride as u32,
+                    1_000_000,
+                    23,
+                    H264RateControl::Vbr,
+                    30,
+                );
+                let mut deepest = 0;
+                for _ in 0..5 {
+                    processor.queue_damage(&[(0, 0, width as i32, height as i32)]);
+                    assert!(processor.process(&frame, &display_tx));
+                    sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    deepest = deepest.max(depth_tx.max_capacity() - depth_tx.capacity());
+                }
+                deepest
+            })
+        };
+
+        // A server that has not taken the first frame holds capture at it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while sent.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the first frame was never sent");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        for _ in 0..5 {
+            assert!(matches!(
+                display_rx.blocking_recv(),
+                Some(DisplayUpdate::Bitmap(_))
+            ));
+        }
+        assert_eq!(capture.join().unwrap(), BITMAP_QUEUE_LIMIT);
+    }
+
+    #[test]
+    fn bitmap_capture_stops_waiting_when_the_session_ends() {
+        let (display_tx, display_rx) = mpsc::channel(128);
+        display_tx
+            .try_send(DisplayUpdate::Resize(DesktopSize {
+                width: 8,
+                height: 4,
+            }))
+            .unwrap();
+
+        let waiter = std::thread::spawn(move || wait_for_bitmap_room(&display_tx));
+        std::thread::sleep(Duration::from_millis(50));
+        drop(display_rx);
+        assert!(!waiter.join().unwrap());
     }
 
     #[test]
