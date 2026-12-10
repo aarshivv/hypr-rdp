@@ -55,6 +55,29 @@ impl std::fmt::Display for FramesRepeatedlyFailed {
 
 impl std::error::Error for FramesRepeatedlyFailed {}
 
+/// Capture restarts the display layer has announced and that must not count
+/// against the restart budget.
+///
+/// Reasserting the managed output's mode after a Hyprland config reload
+/// changes the capture geometry twice: the compositor's reset and the
+/// reapply. Neither is a restart loop, and charging them lets a few config
+/// saves in a row end the session. One process serves one display, so the
+/// count is process-wide.
+static EXPECTED_GEOMETRY_RESTARTS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+/// Announces `count` geometry-driven restarts. Not cumulative: the pair from
+/// one reload replaces any still unclaimed, so announcements can never add
+/// up to an unbounded allowance.
+pub(crate) fn expect_geometry_restarts(count: u32) {
+    EXPECTED_GEOMETRY_RESTARTS.store(count, std::sync::atomic::Ordering::Release);
+}
+
+fn without_expected_restarts(restarts: u32) -> u32 {
+    let expected = EXPECTED_GEOMETRY_RESTARTS.swap(0, std::sync::atomic::Ordering::AcqRel);
+    restarts.saturating_sub(expected)
+}
+
 fn replenished_restarts(restarts: u32, since_last_restart: std::time::Duration) -> u32 {
     if since_last_restart >= CAPTURE_RESTART_BUDGET_RESET {
         0
@@ -253,6 +276,7 @@ fn capture_thread(
                 if let Some(at) = last_restart {
                     restarts = replenished_restarts(restarts, at.elapsed());
                 }
+                restarts = without_expected_restarts(restarts);
                 match capture_session_restart_decision(
                     &err,
                     stop_flag.load(std::sync::atomic::Ordering::Acquire),
@@ -571,6 +595,21 @@ mod tests {
             capture_session_restart_decision(&err, false, 4),
             CaptureRestartDecision::GiveUp { restarts: 5 }
         );
+    }
+
+    #[test]
+    fn expected_geometry_restarts_are_not_charged_and_do_not_accumulate() {
+        // The only test that touches the process-wide allowance.
+        super::expect_geometry_restarts(2);
+        super::expect_geometry_restarts(2);
+        assert_eq!(super::without_expected_restarts(3), 1);
+        assert_eq!(
+            super::without_expected_restarts(3),
+            3,
+            "an allowance is claimed once"
+        );
+        super::expect_geometry_restarts(2);
+        assert_eq!(super::without_expected_restarts(1), 0);
     }
 
     #[test]

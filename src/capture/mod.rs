@@ -238,6 +238,129 @@ fn resize_headless_output(output_name: &str, width: u32, height: u32, scale: f64
     Ok(())
 }
 
+/// Hyprland announces a finished config reload before the monitor rules it
+/// re-read have necessarily been applied to every output.
+const CONFIG_RELOAD_SETTLE: Duration = Duration::from_millis(300);
+const CONFIG_RELOAD_POLL: Duration = Duration::from_millis(500);
+
+/// Puts the managed headless output back to the size this server last gave it.
+///
+/// The size lives in a runtime monitor rule, and a config reload replaces
+/// runtime rules with the config file's, which for a headless output means
+/// its preferred 1920x1080. Left alone, a live session keeps running on the
+/// wrong mode until the client reconnects. Serialized with every other
+/// resize; must not be called from an async context.
+///
+/// `current_size` reports the output's size as the reload left it, so that
+/// the capture restarts a real mode change causes can be announced.
+fn reapply_managed_output_with(
+    inner: &Mutex<HyprDisplayInner>,
+    current_size: impl FnOnce(&str) -> Option<(u32, u32)>,
+    mut resize_headless: impl FnMut(&str, u32, u32, f64) -> Result<()>,
+    mut expect_capture_restarts: impl FnMut(u32),
+) {
+    let gate = Arc::clone(&inner.blocking_lock().resize_gate);
+    let _permit = gate.blocking_lock();
+    let mut inner = inner.blocking_lock();
+    // A physical output is never resized here.
+    if inner.closed || inner.idle_resolution.is_none() {
+        return;
+    }
+    let (width, height) = inner.resolution;
+    let mode_was_reset = current_size(&inner.output_name) != Some((width, height));
+    if mode_was_reset && inner.capture_handle.is_some() {
+        // The compositor's reset and the reapply below each restart capture.
+        expect_capture_restarts(2);
+    }
+    match resize_headless(&inner.output_name, width, height, inner.headless_scale) {
+        Ok(()) => {
+            inner.output_size_unconfirmed = false;
+            if mode_was_reset {
+                tracing::info!(
+                    width,
+                    height,
+                    scale = inner.headless_scale,
+                    "Reapplied managed headless output mode after a Hyprland config reload"
+                );
+            }
+        }
+        Err(error) => {
+            // Leaves the mismatch on record: the next resize, session start
+            // or session end reasserts the mode instead of trusting it.
+            inner.output_size_unconfirmed = true;
+            tracing::warn!(
+                width,
+                height,
+                "Could not reapply managed headless output mode after a config reload: {error:#}"
+            );
+        }
+    }
+}
+
+/// Runs until the display is closed or dropped.
+fn watch_config_reloads(display: std::sync::Weak<Mutex<HyprDisplayInner>>) {
+    let display_gone = || match display.upgrade() {
+        Some(inner) => inner.blocking_lock().closed,
+        None => true,
+    };
+    // Reported once per outage: without the stream a reload silently resets
+    // the managed output, and the default log level hides debug messages.
+    let mut watching = true;
+    fn lost(watching: &mut bool, error: anyhow::Error) {
+        if std::mem::take(watching) {
+            tracing::warn!(
+                "Lost the Hyprland event stream; a config reload will reset the managed output until it returns: {error:#}"
+            );
+        }
+    }
+    loop {
+        let events = crate::hyprland::EventStream::connect()
+            .and_then(|events| events.ensure_registered().map(|()| events));
+        match events {
+            Ok(mut events) => {
+                if !std::mem::replace(&mut watching, true) {
+                    tracing::info!("Watching Hyprland config reloads again");
+                }
+                loop {
+                    if display_gone() {
+                        return;
+                    }
+                    match events.next_event(CONFIG_RELOAD_POLL) {
+                        Ok(Some((event, _))) if event == "configreloaded" => {
+                            std::thread::sleep(CONFIG_RELOAD_SETTLE);
+                            let Some(inner) = display.upgrade() else {
+                                return;
+                            };
+                            reapply_managed_output_with(
+                                &inner,
+                                |name| {
+                                    wayland::output_info(name)
+                                        .ok()
+                                        .map(|info| (info.width, info.height))
+                                },
+                                resize_headless_output,
+                                wayland::expect_geometry_restarts,
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            lost(&mut watching, error);
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(error) => lost(&mut watching, error),
+        }
+        for _ in 0..10 {
+            if display_gone() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
 fn clamp_to_h264_software_limits(width: u32, height: u32) -> (u32, u32) {
     let width = width & !1;
     let height = height & !1;
@@ -664,6 +787,15 @@ impl HyprDisplay {
             presentation_resolution.0 as u16,
             presentation_resolution.1 as u16,
         );
+        if idle_resolution.is_some() {
+            let display = Arc::downgrade(&inner);
+            if let Err(error) = std::thread::Builder::new()
+                .name("config-reload".into())
+                .spawn(move || watch_config_reloads(display))
+            {
+                tracing::warn!(%error, "Cannot watch Hyprland config reloads; a reload will reset the managed output");
+            }
+        }
         let handle = HyprDisplayHandle {
             inner: Arc::clone(&inner),
             session_epoch: Arc::new(AtomicU64::new(0)),
@@ -1869,6 +2001,159 @@ mod managed_headless_resize {
                 .push((name.to_owned(), width, height, scale));
             Ok(())
         }
+    }
+
+    fn idle_capture_handle() -> std::thread::JoinHandle<()> {
+        std::thread::spawn(|| {})
+    }
+
+    #[test]
+    fn config_reload_reapplies_the_live_session_mode() {
+        let mut inner = headless_inner_for_resize_test((3774, 2138));
+        inner.headless_scale = 2.0;
+        inner.idle_resolution = Some((1920, 1080));
+        inner.capture_handle = Some(idle_capture_handle());
+        let inner = Mutex::new(inner);
+        let log = ResizeLog::default();
+        let mut expected_restarts = Vec::new();
+
+        reapply_managed_output_with(
+            &inner,
+            |_| Some((1920, 1080)),
+            recording_resize(&log),
+            |count| expected_restarts.push(count),
+        );
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![("HEADLESS-1".to_owned(), 3774, 2138, 2.0)],
+            "the session's size, not the startup size, must be reasserted"
+        );
+        assert_eq!(inner.blocking_lock().resolution, (3774, 2138));
+        assert_eq!(
+            expected_restarts,
+            vec![2],
+            "the reset and the reapply must not spend the capture restart budget"
+        );
+    }
+
+    #[test]
+    fn config_reload_that_kept_the_mode_announces_no_restarts() {
+        let mut inner = headless_inner_for_resize_test((1920, 1080));
+        inner.capture_handle = Some(idle_capture_handle());
+        let log = ResizeLog::default();
+        let mut expected_restarts = Vec::new();
+
+        reapply_managed_output_with(
+            &Mutex::new(inner),
+            |_| Some((1920, 1080)),
+            recording_resize(&log),
+            |count| expected_restarts.push(count),
+        );
+
+        // The rule is still reasserted: a reload can also move or rescale it.
+        assert_eq!(log.lock().unwrap().len(), 1);
+        assert!(expected_restarts.is_empty());
+    }
+
+    #[test]
+    fn config_reload_without_capture_announces_no_restarts() {
+        let inner = headless_inner_for_resize_test((2560, 1440));
+        let log = ResizeLog::default();
+        let mut expected_restarts = Vec::new();
+
+        reapply_managed_output_with(
+            &Mutex::new(inner),
+            |_| Some((1920, 1080)),
+            recording_resize(&log),
+            |count| expected_restarts.push(count),
+        );
+
+        assert_eq!(log.lock().unwrap().len(), 1);
+        assert!(
+            expected_restarts.is_empty(),
+            "an allowance nobody claims would excuse a later, unrelated restart"
+        );
+    }
+
+    #[test]
+    fn failed_reapply_is_remembered_and_a_later_reload_recovers() {
+        let inner = Mutex::new(headless_inner_for_resize_test((2560, 1440)));
+
+        reapply_managed_output_with(
+            &inner,
+            |_| Some((1920, 1080)),
+            |_, _, _, _| anyhow::bail!("compositor did not answer"),
+            |_| {},
+        );
+        assert!(
+            inner.blocking_lock().output_size_unconfirmed,
+            "a failed reapply must leave the mismatch for the next resize to fix"
+        );
+        assert_eq!(inner.blocking_lock().resolution, (2560, 1440));
+
+        let log = ResizeLog::default();
+        reapply_managed_output_with(
+            &inner,
+            |_| Some((1920, 1080)),
+            recording_resize(&log),
+            |_| {},
+        );
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![("HEADLESS-1".to_owned(), 2560, 1440, 1.0)]
+        );
+        assert!(!inner.blocking_lock().output_size_unconfirmed);
+    }
+
+    #[test]
+    fn config_reload_leaves_unmanaged_and_closed_outputs_alone() {
+        let log = ResizeLog::default();
+
+        let mut physical = headless_inner_for_resize_test((1920, 1080));
+        physical.idle_resolution = None;
+        reapply_managed_output_with(
+            &Mutex::new(physical),
+            |_| None,
+            recording_resize(&log),
+            |_| {},
+        );
+
+        let mut closed = headless_inner_for_resize_test((1920, 1080));
+        closed.closed = true;
+        reapply_managed_output_with(
+            &Mutex::new(closed),
+            |_| None,
+            recording_resize(&log),
+            |_| {},
+        );
+
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn config_reload_waits_for_a_resize_in_progress() {
+        let inner = Arc::new(Mutex::new(headless_inner_for_resize_test((1280, 720))));
+        let gate = Arc::clone(&inner.blocking_lock().resize_gate);
+        let permit = gate.blocking_lock();
+        let log = ResizeLog::default();
+
+        let worker = {
+            let inner = Arc::clone(&inner);
+            let resize = recording_resize(&log);
+            std::thread::spawn(move || {
+                reapply_managed_output_with(&inner, |_| Some((1280, 720)), resize, |_| {})
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "a reload must not interleave with another resize"
+        );
+
+        drop(permit);
+        worker.join().unwrap();
+        assert_eq!(log.lock().unwrap().len(), 1);
     }
 
     /// Runs one start/end pair through the production sink.
