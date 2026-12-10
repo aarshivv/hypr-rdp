@@ -23,6 +23,7 @@ pub(crate) mod auth;
 mod session_hook_connection_tests;
 mod session_hooks;
 mod tls;
+mod transport;
 #[cfg(test)]
 use auth::{ironrdp_credentials, security_mode_for_credentials};
 use auth::{PreparedAuthentication, ServerSecurityMode};
@@ -31,6 +32,7 @@ use session_hooks::{session_hooks_from_config, SessionHooks};
 
 pub struct ServerContext {
     server: RdpServer,
+    bind: SocketAddr,
     pub display_handle: HyprDisplayHandle,
 }
 
@@ -141,6 +143,7 @@ pub async fn setup(config: RuntimeConfig) -> Result<ServerContext> {
 
     Ok(ServerContext {
         server,
+        bind,
         display_handle,
     })
 }
@@ -155,7 +158,12 @@ fn sound_factory_for_audio_mode(audio_mode: AudioMode) -> Option<Box<dyn SoundSe
 }
 
 pub async fn serve(ctx: &mut ServerContext) -> Result<()> {
-    ctx.server.run().await.map_err(server_run_error)
+    let mut source = transport::TcpSource::bind(ctx.bind)?;
+    tracing::info!("Listening for connections on {}", source.local_addr());
+    ctx.server
+        .serve(&mut source)
+        .await
+        .map_err(server_run_error)
 }
 
 fn server_run_error(error: ServerError) -> anyhow::Error {
