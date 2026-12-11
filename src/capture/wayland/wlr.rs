@@ -50,6 +50,37 @@ fn reset_wlr_frame_state(state: &mut AppState) {
     state.shm_format = None;
 }
 
+/// How long the screen may stay quiet after a change before the output is
+/// read once more without waiting for damage.
+///
+/// A damage-driven copy is fulfilled by the compositor's next commit of the
+/// output. A commit that lands while the previous frame is still being
+/// processed, before the next request is in, fulfils nothing, and if the
+/// screen then stops changing there is no later commit either: the client
+/// keeps showing the state before the last change (a menu that has closed, a
+/// pointer that has moved on) until something unrelated redraws the output.
+/// A plain copy makes the compositor render and deliver the current state.
+const WLR_QUIET_REFRESH_DELAY: Duration = Duration::from_millis(100);
+
+/// How long to wait for the in-flight frame before replacing it with a plain
+/// copy of the current output.
+///
+/// After a damage-driven frame a short quiet period is enough reason to look
+/// again. After a refresh the screen is known to be current, so the next look
+/// waits for the stall timeout; that slow cadence also covers a change that
+/// slipped in while the refresh itself was being processed.
+fn wlr_refresh_wait_limit(
+    buffer_sent: bool,
+    inflight_is_refresh: bool,
+    last_completed_was_refresh: bool,
+) -> Duration {
+    if buffer_sent && !inflight_is_refresh && !last_completed_was_refresh {
+        WLR_QUIET_REFRESH_DELAY
+    } else {
+        WLR_FRAME_STALL_TIMEOUT
+    }
+}
+
 fn wlr_frame_wait_stalled(wait_started: Instant, now: Instant) -> bool {
     now.duration_since(wait_started) >= WLR_FRAME_STALL_TIMEOUT
 }
@@ -71,6 +102,25 @@ fn promote_empty_damage_to_full_scan_if_due(
         true
     } else {
         false
+    }
+}
+
+/// Makes every completed copy a full comparison against what the client has.
+///
+/// The damage wlr-screencopy reports belongs to the one compositor frame it
+/// copied. Frames rendered between two copies are never seen, and neither is
+/// their damage, so what they changed back (the spot a pointer left, the last
+/// step of an animation) is in no later report and would stay stale on the
+/// client until something else redraws it. The frame-diff detector narrows
+/// the full frame back down to the tiles that really differ.
+fn widen_damage_to_full_frame(
+    damage_regions: &mut Vec<(i32, i32, i32, i32)>,
+    width: u32,
+    height: u32,
+) {
+    if !damage_regions.is_empty() {
+        damage_regions.clear();
+        damage_regions.push((0, 0, width as i32, height as i32));
     }
 }
 
@@ -253,8 +303,14 @@ pub(super) fn capture_loop_wlr(
     let mut deferred: Option<crate::capture::scale::PreparedPresentationFrame<'_>> = None;
     let mut tx_closed = false;
 
+    // Whether the frame in flight is a plain copy requested to refresh a
+    // quiet screen, and whether the next submitted buffer should be one.
+    let mut inflight_is_refresh = false;
+    let mut refresh_next = false;
+
     loop {
         // Save completed frame state
+        let completed_was_refresh = std::mem::take(&mut inflight_is_refresh);
         let completed_failed = state.frame_failed;
         let completed_idx = cap_idx;
         let completed_damage_regions = state.damage_regions.clone();
@@ -284,6 +340,10 @@ pub(super) fn capture_loop_wlr(
             // A fresh frame supersedes anything the pacer previously skipped.
             deferred = None;
             let mut damage_regions = completed_damage_regions;
+            if completed_was_refresh {
+                // A plain copy reports no damage; compare all of it.
+                damage_regions = vec![(0, 0, width as i32, height as i32)];
+            }
             let promoted_full_scan = promote_empty_damage_to_full_scan_if_due(
                 &mut damage_regions,
                 proc.sent_first_frame,
@@ -292,6 +352,7 @@ pub(super) fn capture_loop_wlr(
                 width,
                 height,
             );
+            widen_damage_to_full_frame(&mut damage_regions, width, height);
             if promoted_full_scan {
                 tracing::trace!(
                     interval_ms = WLR_EMPTY_DAMAGE_FULL_SCAN_INTERVAL.as_millis(),
@@ -403,7 +464,12 @@ pub(super) fn capture_loop_wlr(
                     frame.destroy();
                     return Err(BufferParametersChanged.into());
                 }
-                frame.copy_with_damage(buffers[cap_idx]);
+                if std::mem::take(&mut refresh_next) {
+                    frame.copy(buffers[cap_idx]);
+                    inflight_is_refresh = true;
+                } else {
+                    frame.copy_with_damage(buffers[cap_idx]);
+                }
                 conn.flush().context("Wayland flush failed")?;
                 buffer_sent = true;
                 wait_started = Instant::now();
@@ -411,15 +477,27 @@ pub(super) fn capture_loop_wlr(
             if state.should_stop() {
                 break;
             }
-            if wlr_frame_wait_stalled(wait_started, Instant::now()) {
-                tracing::warn!(
-                    buffer_sent,
-                    timeout_ms = WLR_FRAME_STALL_TIMEOUT.as_millis(),
-                    "WLR frame stalled; restarting screencopy frame"
-                );
+            let wait_limit =
+                wlr_refresh_wait_limit(buffer_sent, inflight_is_refresh, completed_was_refresh);
+            if wait_started.elapsed() >= wait_limit {
+                if !buffer_sent || inflight_is_refresh {
+                    // The compositor owes a frame it was asked for outright.
+                    tracing::warn!(
+                        buffer_sent,
+                        timeout_ms = wait_limit.as_millis(),
+                        "WLR frame stalled; restarting screencopy frame"
+                    );
+                } else {
+                    tracing::trace!(
+                        quiet_ms = wait_limit.as_millis(),
+                        "WLR output quiet; refreshing with a plain copy"
+                    );
+                }
                 frame.destroy();
                 frame = start_wlr_frame(conn, state, qh, output, screencopy_mgr)?;
                 buffer_sent = false;
+                inflight_is_refresh = false;
+                refresh_next = true;
                 wait_started = Instant::now();
             }
         }
@@ -483,6 +561,50 @@ mod tests {
         ));
         assert_eq!(damage, vec![(0, 0, 1920, 1080)]);
         assert_eq!(last_scan, started + WLR_EMPTY_DAMAGE_FULL_SCAN_INTERVAL);
+    }
+
+    #[test]
+    fn quiet_screen_is_refreshed_soon_after_a_change_and_slowly_after_a_refresh() {
+        use super::{wlr_refresh_wait_limit, WLR_QUIET_REFRESH_DELAY};
+
+        // A damage-driven frame was the last thing seen: a commit may have
+        // been missed while it was processed, so look again quickly.
+        assert_eq!(
+            wlr_refresh_wait_limit(true, false, false),
+            WLR_QUIET_REFRESH_DELAY
+        );
+        // The last frame was itself a refresh: the screen is current.
+        assert_eq!(
+            wlr_refresh_wait_limit(true, false, true),
+            WLR_FRAME_STALL_TIMEOUT
+        );
+        // A refresh is in flight, or the buffer is not even submitted yet:
+        // only the stall timeout applies.
+        assert_eq!(
+            wlr_refresh_wait_limit(true, true, false),
+            WLR_FRAME_STALL_TIMEOUT
+        );
+        assert_eq!(
+            wlr_refresh_wait_limit(false, false, false),
+            WLR_FRAME_STALL_TIMEOUT
+        );
+        assert!(WLR_QUIET_REFRESH_DELAY < WLR_FRAME_STALL_TIMEOUT);
+    }
+
+    #[test]
+    fn reported_damage_is_widened_so_skipped_frames_cannot_leave_stale_regions() {
+        // The pointer moved from one tile to another across a frame that was
+        // never copied: only its new position is reported.
+        let mut damage = vec![(640, 320, 64, 64)];
+        super::widen_damage_to_full_frame(&mut damage, 1920, 1080);
+        assert_eq!(damage, vec![(0, 0, 1920, 1080)]);
+
+        let mut none = Vec::new();
+        super::widen_damage_to_full_frame(&mut none, 1920, 1080);
+        assert!(
+            none.is_empty(),
+            "an undamaged frame keeps its own full-scan interval"
+        );
     }
 
     #[test]
