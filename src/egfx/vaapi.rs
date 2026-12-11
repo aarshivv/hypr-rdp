@@ -121,6 +121,32 @@ fn h264_level(
         .map(|(level, ..)| *level)
 }
 
+/// Picks the H.264 profile to encode with, Constrained Baseline first.
+///
+/// An RDP client copies each frame's damaged regions out of the picture that
+/// frame's access unit decodes to, so the decoder must output every picture
+/// as soon as it is decoded. OpenH264, which FreeRDP-based clients commonly
+/// decode with, does that only for the Baseline profiles: for Main and High
+/// it always keeps one picture back for possible reordering, whatever the
+/// stream's VUI says. The client then copies the *previous* frame into the
+/// regions that just changed, and since the server has recorded them as
+/// delivered they stay stale. Baseline costs some compression (CAVLC, no 8x8
+/// transform) and is what the software encoder produces as well.
+fn select_h264_profile(profiles: &[VAProfile]) -> Option<VAProfile> {
+    [
+        sys::VA_PROFILE_H264_CONSTRAINED_BASELINE,
+        sys::VA_PROFILE_H264_HIGH,
+        sys::VA_PROFILE_H264_MAIN,
+    ]
+    .into_iter()
+    .find(|profile| profiles.contains(profile))
+}
+
+/// Constrained Baseline has no CABAC; Main and High are encoded with it.
+fn profile_uses_cabac(profile: VAProfile) -> bool {
+    profile != sys::VA_PROFILE_H264_CONSTRAINED_BASELINE
+}
+
 /// frame_num and pic_order_cnt_lsb for a picture, counted from the last
 /// IDR: §7.4.3 requires an IDR picture to carry frame_num 0, so the
 /// counter rebases at every IDR.
@@ -133,13 +159,15 @@ fn slice_numbering(frames_since_idr: u64) -> (u16, i32) {
 }
 
 /// Build a packed slice header matching the SPS/PPS and VA slice parameters:
-/// 8-bit frame number/POC, CABAC, one reference, and deblocking enabled.
+/// 8-bit frame number/POC, the profile's entropy coder, one reference, and
+/// deblocking enabled.
 /// The returned bit length excludes byte-padding after the final syntax bit.
 fn generate_packed_slice_header(
     is_idr: bool,
     frame_num: u16,
     idr_pic_id: u16,
     poc: i32,
+    cabac: bool,
 ) -> (Vec<u8>, u32) {
     let mut data = Vec::with_capacity(16);
     data.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
@@ -166,7 +194,9 @@ fn generate_packed_slice_header(
         bits.write_bits(0, 1); // long_term_reference_flag
     } else {
         bits.write_bits(0, 1); // adaptive_ref_pic_marking_mode_flag
-        bits.write_ue(0); // cabac_init_idc
+        if cabac {
+            bits.write_ue(0); // cabac_init_idc
+        }
     }
     bits.write_se(0); // slice_qp_delta
     bits.write_ue(0); // disable_deblocking_filter_idc
@@ -211,11 +241,7 @@ fn find_vaapi_device() -> Result<PathBuf> {
             Err(_) => continue,
         };
 
-        let h264_profile = if profiles.contains(&sys::VA_PROFILE_H264_HIGH) {
-            sys::VA_PROFILE_H264_HIGH
-        } else if profiles.contains(&sys::VA_PROFILE_H264_MAIN) {
-            sys::VA_PROFILE_H264_MAIN
-        } else {
+        let Some(h264_profile) = select_h264_profile(&profiles) else {
             continue;
         };
 
@@ -347,6 +373,17 @@ struct VaapiRateControlPolicy {
     max_qp: u32,
 }
 
+/// `disable_frame_skip` in `VAEncMiscParameterRateControl::rc_flags`.
+///
+/// Set in every mode. A hardware encoder allowed to skip emits an access unit
+/// that repeats the previous picture whenever a frame would overrun the
+/// bitrate budget, which the quality ceiling makes likely for a large change.
+/// Nothing in the coded buffer marks it, so the frame is sent with its damage
+/// rectangles and the client copies stale pixels into exactly the regions
+/// that changed; they are then considered delivered and never sent again.
+/// The software encoder reports its skips, so it can leave skipping on.
+const RC_FLAG_DISABLE_FRAME_SKIP: u32 = 1 << 1;
+
 fn vaapi_rate_control_policy(
     bitrate: u32,
     quality: u8,
@@ -361,7 +398,7 @@ fn vaapi_rate_control_policy(
             target_percentage: 100,
             initial_qp: qp.into(),
             min_qp: 0,
-            rc_flags: 0,
+            rc_flags: RC_FLAG_DISABLE_FRAME_SKIP,
             max_qp: u32::from(qp.max(1)),
         },
         H264RateControl::Cqp => VaapiRateControlPolicy {
@@ -371,7 +408,7 @@ fn vaapi_rate_control_policy(
             target_percentage: 100,
             initial_qp: qp.into(),
             min_qp: qp.into(),
-            rc_flags: 1 << 1,
+            rc_flags: RC_FLAG_DISABLE_FRAME_SKIP,
             max_qp: qp.into(),
         },
     }
@@ -528,11 +565,7 @@ impl VaapiEncoder {
             .query_config_profiles()
             .map_err(|e| anyhow::anyhow!("Failed to query profiles: {}", e))?;
 
-        let h264_profile = if profiles.contains(&sys::VA_PROFILE_H264_HIGH) {
-            sys::VA_PROFILE_H264_HIGH
-        } else if profiles.contains(&sys::VA_PROFILE_H264_MAIN) {
-            sys::VA_PROFILE_H264_MAIN
-        } else {
+        let Some(h264_profile) = select_h264_profile(&profiles) else {
             bail!("H.264 encode not supported by VA-API driver");
         };
 
@@ -726,7 +759,13 @@ impl VaapiEncoder {
         idr_pic_id: u16,
         poc: i32,
     ) -> Result<[VaBuffer; 2]> {
-        let (header, bit_length) = generate_packed_slice_header(is_idr, frame_num, idr_pic_id, poc);
+        let (header, bit_length) = generate_packed_slice_header(
+            is_idr,
+            frame_num,
+            idr_pic_id,
+            poc,
+            profile_uses_cabac(self.profile),
+        );
         let param = va::VAEncPackedHeaderParameterBuffer {
             type_: va::VAEncPackedHeaderType_VAEncPackedHeaderSlice,
             bit_length,
@@ -1255,7 +1294,11 @@ impl VaapiEncoder {
         params.chroma_qp_index_offset = 0;
         params.second_chroma_qp_index_offset = 0;
         params.pic_fields = va::_VAEncPictureParameterBufferH264__bindgen_ty_1 {
-            value: h264_pic_fields_value(is_idr, transform_8x8),
+            value: h264_pic_fields_value(
+                is_idr,
+                transform_8x8,
+                u32::from(profile_uses_cabac(self.profile)),
+            ),
         };
         params
     }
@@ -1371,9 +1414,13 @@ impl VaapiEncoder {
         let profile_idc: u32 = match self.profile {
             sys::VA_PROFILE_H264_HIGH => 100,
             sys::VA_PROFILE_H264_MAIN => 77,
+            sys::VA_PROFILE_H264_CONSTRAINED_BASELINE => 66,
             _ => 100,
         };
         let is_high_profile = profile_idc >= 100;
+        let is_baseline = profile_idc == 66;
+        // Constrained Baseline is Baseline with constraint_set0 and 1 set.
+        let constraint_flags: u32 = if is_baseline { 0b1100_0000 } else { 0 };
 
         let mb_width = self.width.div_ceil(16);
         let mb_height = self.height.div_ceil(16);
@@ -1400,7 +1447,7 @@ impl VaapiEncoder {
         bs.write_bits(7, 5);
 
         bs.write_bits(profile_idc, 8);
-        bs.write_bits(0, 8);
+        bs.write_bits(constraint_flags, 8);
         bs.write_bits(self.level_idc as u32, 8);
         bs.write_ue(0);
 
@@ -1471,7 +1518,7 @@ impl VaapiEncoder {
 
         bs.write_ue(0); // pic_parameter_set_id
         bs.write_ue(0); // seq_parameter_set_id
-        bs.write_bits(1, 1); // entropy_coding_mode_flag (CABAC)
+        bs.write_bits(u32::from(profile_uses_cabac(self.profile)), 1); // entropy_coding_mode_flag
         bs.write_bits(0, 1); // bottom_field_pic_order_in_frame_present_flag
         bs.write_ue(0); // num_slice_groups_minus1
         bs.write_ue(0); // num_ref_idx_l0_default_active_minus1
@@ -1491,11 +1538,12 @@ impl VaapiEncoder {
             bs.write_bits(1, 1); // transform_8x8_mode_flag
             bs.write_bits(0, 1); // pic_scaling_matrix_present_flag
             bs.write_se(0); // second_chroma_qp_index_offset
-        } else {
+        } else if !is_baseline {
             bs.write_bits(0, 1); // transform_8x8_mode_flag
             bs.write_bits(0, 1); // pic_scaling_matrix_present_flag
             bs.write_se(0); // second_chroma_qp_index_offset
         }
+        // The Baseline profiles have no such PPS extension.
 
         bs.write_rbsp_trailing_bits();
         buf.extend_from_slice(&bs.finish_with_emulation_prevention());
@@ -1550,10 +1598,13 @@ fn h264_vui_fields_value() -> u32 {
         | (motion_vectors_over_pic_boundaries_flag << 15)
 }
 
-fn h264_pic_fields_value(is_idr: bool, transform_8x8_mode_flag: u32) -> u32 {
+fn h264_pic_fields_value(
+    is_idr: bool,
+    transform_8x8_mode_flag: u32,
+    entropy_coding_mode_flag: u32,
+) -> u32 {
     let idr_pic_flag = u32::from(is_idr);
     let reference_pic_flag = 1;
-    let entropy_coding_mode_flag = 1;
     let deblocking_filter_control_present_flag = 1;
 
     idr_pic_flag
@@ -1792,6 +1843,69 @@ mod tests {
         );
     }
 
+    /// The RDP client blits the damaged regions out of the picture each
+    /// access unit decodes to, so every access unit must decode at once to
+    /// the frame it was encoded from. OpenH264 holds one picture back for
+    /// every profile but Baseline, which hands the client the previous frame
+    /// and leaves the changed regions stale.
+    #[test]
+    #[ignore = "requires a VA-API H.264 encoder"]
+    fn vaapi_access_units_decode_immediately_to_their_own_frame() {
+        use openh264::decoder::{Decoder, DecoderConfig, Flush};
+        use openh264::OpenH264API;
+
+        const WIDTH: usize = 1920;
+        const HEIGHT: usize = 1080;
+        const FRAMES: usize = 12;
+
+        let mut encoder = VaapiEncoder::new(
+            WIDTH as u32,
+            HEIGHT as u32,
+            10_000_000,
+            60,
+            23,
+            H264RateControl::Vbr,
+        )
+        .expect("raw VA-API VBR encoder must initialize");
+        // A streaming client never flushes: a flush tells the decoder the
+        // stream has ended, and it hides exactly the delay under test.
+        let mut decoder = Decoder::with_api_config(
+            OpenH264API::from_source(),
+            DecoderConfig::default().flush_after_decode(Flush::NoFlush),
+        )
+        .expect("OpenH264 decoder must initialize");
+
+        let frames: Vec<Vec<u8>> = (0..FRAMES)
+            .map(|index| tiled_bgra_frame(WIDTH, HEIGHT, index * 7))
+            .collect();
+        let expected: Vec<Vec<u8>> = frames.iter().map(|frame| expected_luma(frame)).collect();
+
+        let mut decoded_as = Vec::new();
+        for (index, frame) in frames.iter().enumerate() {
+            let packet = encoder.encode(frame, WIDTH * 4).expect("frame must encode");
+            let picture = decoder
+                .decode(&packet)
+                .unwrap_or_else(|error| panic!("access unit {index} rejected: {error}"));
+            let closest = picture.as_ref().map(|picture| {
+                (0..FRAMES)
+                    .map(|candidate| (candidate, decoded_luma_mse(picture, &expected[candidate])))
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .expect("candidates")
+            });
+            eprintln!(
+                "access unit {index}: bytes={}, decoded={closest:?}",
+                packet.len()
+            );
+            decoded_as.push(closest.map(|(frame, _)| frame));
+        }
+
+        let in_order: Vec<Option<usize>> = (0..FRAMES).map(Some).collect();
+        assert_eq!(
+            decoded_as, in_order,
+            "each access unit must decode immediately to the frame it encodes"
+        );
+    }
+
     struct TestBitReader {
         data: Vec<u8>,
         bit_pos: usize,
@@ -1960,7 +2074,8 @@ mod tests {
         let frame_num = 0;
         let idr_pic_id = h264_idr_pic_id(3);
         let poc = 0;
-        let (header, bit_length) = generate_packed_slice_header(true, frame_num, idr_pic_id, poc);
+        let (header, bit_length) =
+            generate_packed_slice_header(true, frame_num, idr_pic_id, poc, true);
         assert_eq!(&header[..5], &[0, 0, 0, 1, 0x65]);
 
         let mut bits = TestBitReader::from_escaped(&header[5..]);
@@ -1983,7 +2098,7 @@ mod tests {
     fn vaapi_packed_p_slice_header_matches_va_slice_fields() {
         let frame_num = 31;
         let poc = 62;
-        let (header, bit_length) = generate_packed_slice_header(false, frame_num, 0, poc);
+        let (header, bit_length) = generate_packed_slice_header(false, frame_num, 0, poc, true);
         assert_eq!(&header[..5], &[0, 0, 0, 1, 0x61]);
 
         let mut bits = TestBitReader::from_escaped(&header[5..]);
@@ -2010,7 +2125,7 @@ mod tests {
                 for poc in [0i32, 2, 126, 254] {
                     let idr_pic_id = h264_idr_pic_id(u64::from(frame_num));
                     let (header, _) =
-                        generate_packed_slice_header(is_idr, frame_num, idr_pic_id, poc);
+                        generate_packed_slice_header(is_idr, frame_num, idr_pic_id, poc, true);
                     let mut bits = TestBitReader::from_escaped(&header[5..]);
                     assert_eq!(bits.read_ue(), 0);
                     assert_eq!(
@@ -2140,7 +2255,10 @@ mod tests {
         assert_eq!(policy.initial_qp, 23);
         assert_eq!(policy.min_qp, 0);
         assert_eq!(policy.target_percentage, 100);
-        assert_eq!(policy.rc_flags, 0);
+        assert_eq!(
+            policy.rc_flags, RC_FLAG_DISABLE_FRAME_SKIP,
+            "an unreported skipped frame leaves its damage stale on the client"
+        );
         assert_eq!(policy.max_qp, 23);
 
         let parameters = vaapi_rate_control_parameters(policy, 30);
@@ -2171,7 +2289,7 @@ mod tests {
         assert_eq!(policy.pic_init_qp, 32);
         assert_eq!(policy.initial_qp, 32);
         assert_eq!(policy.min_qp, 32);
-        assert_eq!(policy.rc_flags, 1 << 1);
+        assert_eq!(policy.rc_flags, RC_FLAG_DISABLE_FRAME_SKIP);
         assert_eq!(policy.max_qp, 32);
 
         let parameters = vaapi_rate_control_parameters(policy, 30);

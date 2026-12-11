@@ -62,6 +62,8 @@ pub(crate) const VA_EXPORT_SURFACE_READ_ONLY: u32 = va::VA_EXPORT_SURFACE_READ_O
 pub(crate) const VA_EXPORT_SURFACE_COMPOSED_LAYERS: u32 = va::VA_EXPORT_SURFACE_COMPOSED_LAYERS;
 
 pub(crate) const VA_PROFILE_NONE: VAProfile = va::VAProfile_VAProfileNone;
+pub(crate) const VA_PROFILE_H264_CONSTRAINED_BASELINE: VAProfile =
+    va::VAProfile_VAProfileH264ConstrainedBaseline;
 pub(crate) const VA_PROFILE_H264_MAIN: VAProfile = va::VAProfile_VAProfileH264Main;
 pub(crate) const VA_PROFILE_H264_HIGH: VAProfile = va::VAProfile_VAProfileH264High;
 pub(crate) const VA_ENTRYPOINT_ENC_SLICE: VAEntrypoint = va::VAEntrypoint_VAEntrypointEncSlice;
